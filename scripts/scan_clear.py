@@ -456,22 +456,140 @@ def _estimate_vertical_dewarp_field(gray: np.ndarray) -> np.ndarray | None:
     if float(np.min(1.0 + ddy)) < 0.85 or float(np.max(1.0 + ddy)) > 1.15:
         return None
     return dy_px
+def _estimate_horizontal_dewarp_field(gray: np.ndarray) -> np.ndarray | None:
+    """
+    Estimate a smooth 2D horizontal displacement field dx(y, x) from vertical lines
+    (such as table borders, ruled columns, and page frames).
+    Returns None if too few reliable vertical lines are detected.
+    """
+    h, w = gray.shape
+    work_w = min(1000, w)
+    scale = work_w / float(w)
+    work_h = max(1, int(round(h * scale)))
+    small = cv2.resize(gray, (work_w, work_h), interpolation=cv2.INTER_AREA)
+    bw = cv2.adaptiveThreshold(
+        small, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, 12
+    )
+    # Isolate vertical line segments and suppress horizontal text/rules.
+    ky = max(19, int(work_h * 0.045))
+    vert_only = cv2.morphologyEx(
+        bw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, ky)), iterations=1
+    )
+    # Bridge small gaps along vertical lines (e.g., where text or stamps cross a border).
+    bridge_y = max(9, int(work_h * 0.02))
+    vert_only = cv2.morphologyEx(
+        vert_only, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (3, bridge_y)), iterations=1
+    )
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(vert_only, connectivity=8)
+    sample_xs: list[float] = []
+    sample_ys: list[float] = []
+    sample_dxs: list[float] = []
+    valid_lines = 0
+    line_x_centers: list[float] = []
+    min_line_h = work_h * 0.18
+    max_line_w = max(10, work_w * 0.025)
+    for label_id in range(1, num_labels):
+        x, y, cw, ch, _ = stats[label_id]
+        if ch < min_line_h or cw > max_line_w or cw < 1:
+            continue
+        if ch / float(cw) < 6.0:
+            continue
+        roi = labels[y : y + ch, x : x + cw] == label_id
+        row_xs: list[float] = []
+        row_ys: list[float] = []
+        step = max(2, ch // 40)
+        for ry in range(0, ch, step):
+            xs_in_row = np.flatnonzero(roi[ry, :])
+            if xs_in_row.size > 0:
+                row_xs.append(float(x + xs_in_row.mean()))
+                row_ys.append(float(y + ry))
+        if len(row_ys) < 10:
+            continue
+        xs_arr = np.asarray(row_xs)
+        ys_arr = np.asarray(row_ys)
+        # Reject diagonal strokes (must be within ~6 deg of vertical).
+        lin_slope, _ = np.polyfit(ys_arr, xs_arr, deg=1)
+        if abs(lin_slope) > 0.10:
+            continue
+        yn = (ys_arr - work_h * 0.5) / (work_h * 0.5)
+        coeffs = np.polyfit(yn, xs_arr, deg=2)
+        fitted = np.polyval(coeffs, yn)
+        residual = np.mean(np.abs(xs_arr - fitted))
+        if residual > 2.5:
+            continue
+        baseline = float(np.median(fitted))
+        dx = fitted - baseline
+        if np.max(np.abs(dx)) > work_w * 0.04:
+            continue
+        valid_lines += 1
+        line_x_centers.append(baseline / work_w)
+        for px, py, pdx in zip(fitted, ys_arr, dx):
+            sample_xs.append(px / work_w)
+            sample_ys.append(py / work_h)
+            sample_dxs.append(pdx / work_w)
+    if valid_lines < 2 or len(sample_ys) < 30:
+        return None
+    if (max(line_x_centers) - min(line_x_centers)) < 0.25:
+        return None
+    # Fit a lightly regularized 2D surface (deg 1 in x, deg 2 in y) for dx(x, y)
+    # so perspective trapezoid skew (x*y) and vertical bowing (y^2) are straightened.
+    sx = np.asarray(sample_xs) * 2.0 - 1.0
+    sy = np.asarray(sample_ys) * 2.0 - 1.0
+    sd = np.asarray(sample_dxs)
+    design = np.column_stack(
+        [
+            np.ones_like(sx),
+            sx,
+            sy,
+            sy**2,
+            sx * sy,
+            sx * (sy**2),
+        ]
+    )
+    reg = np.eye(design.shape[1], dtype=np.float64) * 0.05
+    reg[0, 0] = 0.0
+    weights = np.linalg.solve(design.T @ design + reg, design.T @ sd)
+    pred = design @ weights
+    if np.max(np.abs(pred)) * work_w < 1.5:
+        return None
+    grid_x = np.linspace(-1.0, 1.0, w, dtype=np.float32)
+    grid_y = np.linspace(-1.0, 1.0, h, dtype=np.float32)
+    gx, gy = np.meshgrid(grid_x, grid_y)
+    gx_c = np.clip(gx, float(sx.min()), float(sx.max()))
+    gy_c = np.clip(gy, float(sy.min()), float(sy.max()))
+    dx_norm = (
+        weights[0]
+        + weights[1] * gx_c
+        + weights[2] * gy_c
+        + weights[3] * (gy_c**2)
+        + weights[4] * gx_c * gy_c
+        + weights[5] * gx_c * (gy_c**2)
+    )
+    if float(np.max(np.abs(dx_norm))) > 0.08:
+        return None
+    dx_px = (dx_norm * w).astype(np.float32)
+    ddx = np.diff(dx_px, axis=1)
+    if float(np.min(1.0 + ddx)) < 0.85 or float(np.max(1.0 + ddx)) > 1.15:
+        return None
+    return dx_px
 def dewarp_page(img: np.ndarray) -> np.ndarray:
-    """Flatten curved text lines on a photographed book page."""
+    """Flatten curved text lines and straighten vertical lines on a photographed page."""
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     dy = _estimate_vertical_dewarp_field(gray)
-    if dy is None:
+    dx = _estimate_horizontal_dewarp_field(gray)
+    if dy is None and dx is None:
         return img
     h, w = gray.shape
     map_x, map_y = np.meshgrid(
         np.arange(w, dtype=np.float32),
         np.arange(h, dtype=np.float32),
     )
-    # Sample from (y + dy) so curved lines map onto straight horizontal lines.
-    map_y_warped = np.clip(map_y + dy, 0, h - 1)
+    # Sample from (x + dx, y + dy) so curved/tilted lines map onto straight axes.
+    map_x_warped = np.clip(map_x + dx, 0, w - 1) if dx is not None else map_x
+    map_y_warped = np.clip(map_y + dy, 0, h - 1) if dy is not None else map_y
     return cv2.remap(
         img,
-        map_x,
+        map_x_warped,
         map_y_warped,
         interpolation=cv2.INTER_CUBIC,
         borderMode=cv2.BORDER_REPLICATE,
