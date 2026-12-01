@@ -780,6 +780,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="JPEG output quality from 1 to 100 (default: 92).",
     )
     parser.add_argument(
+        "--suffix",
+        type=str,
+        default="_clean",
+        help="Filename suffix before .jpg when writing to an output directory (default: _clean).",
+    )
+    parser.add_argument(
         "--pdf",
         type=Path,
         default=None,
@@ -816,8 +822,9 @@ def main(argv: list[str] | None = None) -> int:
             if single_file_output:
                 out_path = args.output
             else:
-                suffix = f"_p{idx}" if len(pages) > 1 else ""
-                out_name = f"{src.stem}{suffix}_clean.jpg"
+                page_tag = f"_p{idx}" if len(pages) > 1 else ""
+                file_suffix = args.suffix[:-4] if args.suffix.lower().endswith(".jpg") else args.suffix
+                out_name = f"{src.stem}{page_tag}{file_suffix}.jpg"
                 out_path = args.output / out_name
             if imwrite_unicode(out_path, page, quality=args.quality):
                 saved_paths.append(out_path)
