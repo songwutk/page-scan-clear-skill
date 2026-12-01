@@ -225,7 +225,7 @@ def _measure_line_skew(img: np.ndarray) -> tuple[float | None, float | None]:
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     edges = cv2.Canny(gray, 50, 150)
     min_len = int(min(small.shape[:2]) * 0.14)
-    lines = cv2.HoughLinesP(edges, 1, np.pi / 180.0, threshold=80, minLineLength=min_len, maxLineGap=10)
+    lines = cv2.HoughLinesP(edges, 1, np.pi / 720.0, threshold=80, minLineLength=min_len, maxLineGap=10)
     if lines is None:
         return None, None
     h_angles: list[float] = []
@@ -335,7 +335,46 @@ def auto_crop_perspective(img: np.ndarray) -> np.ndarray:
     trim_y = max(2, int(max_h * 0.008))
     if max_w > trim_x * 4 and max_h > trim_y * 4:
         warped = warped[trim_y : max_h - trim_y, trim_x : max_w - trim_x]
-    return warped
+    return _fine_deskew_by_lines(warped)
+def _fine_deskew_by_lines(img: np.ndarray) -> np.ndarray:
+    """Apply a fine rotation deskew if clear straight edges/lines share a residual tilt."""
+    h, w = img.shape[:2]
+    scale = min(1.0, 900.0 / max(h, w))
+    small = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 40, 120)
+    min_len = int(min(small.shape[:2]) * 0.12)
+    lines = cv2.HoughLinesP(edges, 1, np.pi / 720.0, threshold=60, minLineLength=min_len, maxLineGap=10)
+    if lines is None:
+        return img
+    h_angles: list[float] = []
+    h_weights: list[float] = []
+    for x1, y1, x2, y2 in lines.reshape(-1, 4):
+        ang = float(np.degrees(np.arctan2(y2 - y1, x2 - x1)))
+        if ang > 90.0:
+            ang -= 180.0
+        elif ang < -90.0:
+            ang += 180.0
+        if abs(ang) < 10.0:
+            h_angles.append(ang)
+            h_weights.append(float(np.hypot(x2 - x1, y2 - y1)))
+    if len(h_angles) < 6:
+        return img
+    arr = np.asarray(h_angles, dtype=np.float64)
+    w_arr = np.asarray(h_weights, dtype=np.float64)
+    order = np.argsort(arr)
+    arr_s, w_s = arr[order], w_arr[order]
+    cdf = np.cumsum(w_s) / np.sum(w_s)
+    q25 = float(np.interp(0.25, cdf, arr_s))
+    q50 = float(np.interp(0.50, cdf, arr_s))
+    q75 = float(np.interp(0.75, cdf, arr_s))
+    if (q75 - q25) > 2.5 or abs(q50) <= 0.35 or abs(q50) >= 8.0:
+        return img
+    center = (w * 0.5, h * 0.5)
+    rot = cv2.getRotationMatrix2D(center, float(q50), 1.0)
+    return cv2.warpAffine(
+        img, rot, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+    )
 def _estimate_vertical_dewarp_field(gray: np.ndarray) -> np.ndarray | None:
     """
     Estimate a smooth 2D vertical displacement field dy(y, x) from curved text lines.
