@@ -739,6 +739,8 @@ def _estimate_horizontal_dewarp_field(gray: np.ndarray) -> np.ndarray | None:
     if float(np.min(1.0 + ddx)) < 0.85 or float(np.max(1.0 + ddx)) > 1.15:
         return None
     return dx_px
+
+
 def _robust_polyfit(u: np.ndarray, v: np.ndarray, deg: int, iters: int = 3) -> tuple[np.ndarray, np.ndarray]:
     """Polynomial fit v(u) with iterative outlier rejection. Returns (inlier_mask, fitted_v)."""
     c, s = float(u.mean()), max(1.0, float(np.ptp(u)) * 0.5)
@@ -787,6 +789,83 @@ def _fragments_join(
         return False
     xm = 0.5 * (xl + xr)
     return abs((yl + kl * (xm - xl)) - (yr + kr * (xm - xr))) < tol + 0.01 * max(gap, 0.0)
+
+
+def _bridge_thin_strokes(bw: np.ndarray, max_h: int, gap: int) -> np.ndarray:
+    """
+    Close small gaps along thin horizontal strokes, so a broken or dashed rule (common
+    on photocopied forms) reads as one continuous line. Only components at most
+    `max_h` px tall are bridged, so text glyphs are not smeared together.
+    """
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(bw, connectivity=8)
+    thin = stats[:, 3] <= max_h
+    thin[0] = False
+    pieces = thin[labels].astype(np.uint8) * 255
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (gap, 1))
+    return cv2.bitwise_or(bw, cv2.morphologyEx(pieces, cv2.MORPH_CLOSE, kernel))
+
+
+def _trace_rule_ends(
+    bw: np.ndarray, u: np.ndarray, v: np.ndarray, max_gap: int, max_run: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Follow a rule past both ends of its detected span, column by column, so a sharply
+    bent end (paper curling up at an edge) is measured too. Each step looks for a thin
+    ink run next to the position predicted from the recent slope. Tracing stops at a
+    gap longer than `max_gap`, at an ink run taller than `max_run` (a column rule or a
+    glyph crossing), or at the image border. Returns the extended (u, v) samples.
+    """
+    h, w = bw.shape
+    pieces_u: list[np.ndarray] = []
+    pieces_v: list[np.ndarray] = []
+    for direction in (-1, 1):
+        tail = slice(-8, None) if direction > 0 else slice(0, 8)
+        hist_u, hist_v = list(u[tail]), list(v[tail])
+        k = float(np.polyfit(hist_u, hist_v, 1)[0]) if len(hist_u) >= 2 else 0.0
+        x = int(round(u[-1] if direction > 0 else u[0]))
+        y = float(v[-1] if direction > 0 else v[0])
+        found_u: list[float] = []
+        found_v: list[float] = []
+        miss = 0
+        while True:
+            x += direction
+            if x < 0 or x >= w:
+                break
+            y_pred = y + k * direction
+            yi = int(round(y_pred))
+            lo, hi = max(0, yi - 2), min(h, yi + 3)
+            rows = np.flatnonzero(bw[lo:hi, x]) + lo
+            if rows.size == 0:
+                y = y_pred
+                miss += 1
+                if miss > max_gap:
+                    break
+                continue
+            top = bot = int(rows[np.argmin(np.abs(rows - y_pred))])
+            while top > 0 and bw[top - 1, x]:
+                top -= 1
+            while bot < h - 1 and bw[bot + 1, x]:
+                bot += 1
+            if bot - top + 1 > max_run:
+                break
+            y = 0.5 * (top + bot)
+            miss = 0
+            found_u.append(float(x))
+            found_v.append(y)
+            hist_u.append(float(x))
+            hist_v.append(y)
+            if len(found_u) >= 4:
+                k = float(np.clip(np.polyfit(hist_u[-16:], hist_v[-16:], 1)[0], -0.35, 0.35))
+        if direction < 0:
+            pieces_u.insert(0, np.asarray(found_u[::-1]))
+            pieces_v.insert(0, np.asarray(found_v[::-1]))
+        else:
+            pieces_u.append(np.asarray(found_u))
+            pieces_v.append(np.asarray(found_v))
+    return (
+        np.concatenate([pieces_u[0], u, pieces_u[1]]),
+        np.concatenate([pieces_v[0], v, pieces_v[1]]),
+    )
 
 
 def _rule_curves(bw: np.ndarray, min_span_frac: float) -> tuple[list[tuple[np.ndarray, np.ndarray]], np.ndarray]:
@@ -857,7 +936,30 @@ def _rule_curves(bw: np.ndarray, min_span_frac: float) -> tuple[list[tuple[np.nd
         # later because it does not meet the ruled grid).
         if abs(float(np.polyfit(gu[keep], fitted[keep], 1)[0])) > 0.12:
             continue
-        curves.append((gu[keep], fitted[keep]))
+        cu, cv = _trace_rule_ends(bw, gu[keep], fitted[keep], max_gap=max(4, int(w * 0.01)), max_run=int(max_thick))
+        # Resample evenly: traced ends are found pixel by pixel and would otherwise
+        # outweigh the body of the rule in later medians.
+        step = max(1.0, float(np.median(np.diff(gu[keep]))))
+        u_even = np.arange(cu[0], cu[-1] + 1e-6, step)
+        cu, cv = u_even, np.interp(u_even, cu, cv)
+        # A real rule has clear paper on at least one side. Inside a halftone fill
+        # (a shaded header band) bridged speckle can form long "lines" that do not.
+        xi = np.clip(np.round(cu).astype(int), 0, w - 1)
+        yi = np.round(cv).astype(int)
+
+        def ink_frac(o1: int, o2: int) -> float:
+            hit = np.zeros(xi.size, dtype=bool)
+            for o in range(o1, o2 + 1):
+                yy = yi + o
+                ok = (yy >= 0) & (yy < h)
+                hit[ok] |= bw[yy[ok], xi[ok]] > 0
+            return float(hit.mean())
+
+        side = max(3, int(round(max_thick * 0.6)))
+        if min(ink_frac(-side - 2, -side), ink_frac(side, side + 2)) > 0.3 * ink_frac(-1, 1):
+            continue
+        rules[np.clip(np.round(cv).astype(int), 0, h - 1), np.clip(cu.astype(int), 0, w - 1)] = 255
+        curves.append((cu, cv))
     return curves, rules
 
 
@@ -894,6 +996,53 @@ def _dotted_line_curves(bw: np.ndarray) -> tuple[list[tuple[np.ndarray, np.ndarr
             continue
         curves.append((xs, ys))
     return curves, mask
+
+
+def _filled_bar_edges(bw: np.ndarray) -> tuple[list[tuple[np.ndarray, np.ndarray]], np.ndarray]:
+    """
+    Top and bottom edges of shaded bars (table header bands printed as a solid or
+    halftone fill). Their edges are straight printed lines too, and often the only
+    reference above a table. Returns (edge curves, bar mask).
+    """
+    h, w = bw.shape
+    k = max(5, int(round(w * 0.007)))
+    m = max(9, int(round(w * 0.015)))
+    solid = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (k, k)))
+    solid = cv2.morphologyEx(solid, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (m, m)))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(solid, connectivity=8)
+    curves: list[tuple[np.ndarray, np.ndarray]] = []
+    mask = np.zeros_like(bw)
+    for i in range(1, n):
+        x, y, cw, ch, _ = stats[i]
+        if cw < w * 0.25:
+            continue
+        roi = labels[y : y + ch, x : x + cw] == i
+        us: list[float] = []
+        tops: list[float] = []
+        bots: list[float] = []
+        for c in range(0, cw, max(1, cw // 160)):
+            r = np.flatnonzero(roi[:, c])
+            if r.size:
+                us.append(float(x + c))
+                tops.append(float(y + r[0]))
+                bots.append(float(y + r[-1]))
+        if len(us) < 10:
+            continue
+        thick = np.asarray(bots) - np.asarray(tops)
+        t10, t50, t90 = np.percentile(thick, [10, 50, 90])
+        # A printed bar has a steady thickness; merged bold text or a photo does not.
+        if t50 > h * 0.08 or (t90 - t10) > 0.5 * t50:
+            continue
+        u = np.asarray(us)
+        edges = []
+        for edge in (np.asarray(tops), np.asarray(bots)):
+            keep, fitted = _robust_polyfit(u, edge, 3 if np.ptp(u) > w * 0.5 else 2)
+            edges.append((u[keep], fitted[keep]))
+        if any(abs(float(np.polyfit(eu, ev, 1)[0])) > 0.12 for eu, ev in edges):
+            continue
+        curves.extend(edges)
+        mask[labels == i] = 255
+    return curves, cv2.dilate(mask, np.ones((k, k), np.uint8))
 
 
 def _text_line_curves(bw_text: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
@@ -965,12 +1114,16 @@ def _membrane_field(
         np.add.at(ata, (b, a), -lam)
     ata[np.diag_indices(n)] += ridge
     return np.linalg.solve(ata, atb).reshape(ny, nx)
+
+
 def _weighted_median(values: list[float], weights: list[float]) -> float:
     v = np.asarray(values, dtype=np.float64)
     wt = np.asarray(weights, dtype=np.float64)
     order = np.argsort(v)
     cdf = np.cumsum(wt[order]) / np.sum(wt)
     return float(np.interp(0.5, cdf, v[order]))
+
+
 def _estimate_rule_guided_fields(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
     """
     Straighten a page using its printed table/form rules as the primary reference
@@ -988,10 +1141,14 @@ def _estimate_rule_guided_fields(gray: np.ndarray) -> tuple[np.ndarray, np.ndarr
     bw = cv2.adaptiveThreshold(
         small, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, 12
     )
-    h_rules, h_mask = _rule_curves(bw, min_span_frac=0.25)
+    # Rules on photocopied forms are often broken or dashed: bridge thin pieces first.
+    def bridged(b: np.ndarray) -> np.ndarray:
+        return _bridge_thin_strokes(b, max(3, int(round(b.shape[1] * 0.004))), max(5, int(round(b.shape[1] * 0.012))))
+
+    h_rules, h_mask = _rule_curves(bridged(bw), min_span_frac=0.25)
     if len(h_rules) < 2:
         return None
-    v_cand, v_mask_t = _rule_curves(bw.T, min_span_frac=0.08)
+    v_cand, v_mask_t = _rule_curves(bridged(np.ascontiguousarray(bw.T)), min_span_frac=0.08)
     # Keep only vertical rules that belong to the ruled grid: they must meet at
     # least two horizontal rules (rejects tall handwriting strokes).
     v_rules: list[tuple[np.ndarray, np.ndarray]] = []
@@ -1009,9 +1166,12 @@ def _estimate_rule_guided_fields(gray: np.ndarray) -> tuple[np.ndarray, np.ndarr
     # Printed dotted leader lines ("Date ......") are straight references too; they
     # anchor areas the table does not reach (e.g. the header of a form).
     dotted, dot_mask = _dotted_line_curves(bw)
-    # Text lines, measured with rules and dots erased so table cells don't merge into blobs.
+    # Edges of shaded header bars: straight references above the table.
+    bars, bar_mask = _filled_bar_edges(bw)
+    # Text lines, measured with rules, dots and bars erased so table cells don't merge into blobs.
     rule_px = cv2.dilate(
-        cv2.bitwise_or(cv2.bitwise_or(h_mask, v_mask_t.T), dot_mask), np.ones((5, 5), np.uint8)
+        cv2.bitwise_or(cv2.bitwise_or(cv2.bitwise_or(h_mask, v_mask_t.T), dot_mask), bar_mask),
+        np.ones((5, 5), np.uint8),
     )
     text_lines = _text_line_curves(cv2.bitwise_and(bw, cv2.bitwise_not(rule_px)))
     # Printed lines outrank text near them. Text written on a rule or dotted line
@@ -1019,7 +1179,7 @@ def _estimate_rule_guided_fields(gray: np.ndarray) -> tuple[np.ndarray, np.ndarr
     # text line whose slope disagrees with a close printed line is a mis-detection
     # (e.g. merged with a signature). Either would otherwise fight the printed line
     # and fold the field between them.
-    refs = h_rules + dotted
+    refs = h_rules + dotted + bars
     near = work_h * 0.05
 
     def overruled_by_reference(xs: np.ndarray, ys: np.ndarray) -> bool:
@@ -1053,10 +1213,10 @@ def _estimate_rule_guided_fields(gray: np.ndarray) -> tuple[np.ndarray, np.ndarr
     cell = max(12.0, max(work_w, work_h) * 0.025)
     # dy samples: each horizontal curve -> its own straight target row.
     py_l, px_l, pv_l, pw_l = [], [], [], []
-    # Printed rules are precise references (weight 4), dotted leaders nearly so (3);
-    # text lines are noisier (Thai above/below marks and handwriting shift their
-    # centroid), so they only guide gently.
-    for curves, weight in ((h_rules, 4.0), (dotted, 3.0), (text_lines, 0.3)):
+    # Printed rules are precise references (weight 4), dotted leaders nearly so (3),
+    # shaded-bar edges are slightly ragged (2); text lines are noisier (Thai
+    # above/below marks and handwriting shift their centroid), so they only guide gently.
+    for curves, weight in ((h_rules, 4.0), (dotted, 3.0), (bars, 2.0), (text_lines, 0.3)):
         for xs, ys in curves:
             tgt = float(np.median(ys - (xs - xc) * tan_t))
             step = max(1, int(len(xs) // max(8, int(np.ptp(xs) / (cell * 0.5)))))
@@ -1219,6 +1379,8 @@ def process_image(
             enhanced = add_white_margin(enhanced, left_pct=pad_left)
         results.append(enhanced)
     return results
+
+
 def add_white_margin(img: np.ndarray, left_pct: float = 0.0) -> np.ndarray:
     """Add a pure-white margin on the left, sized as a percent of page width."""
     px = int(round(img.shape[1] * float(np.clip(left_pct, 0.0, 50.0)) / 100.0))

@@ -17,7 +17,7 @@ flat, high-contrast scans with pure white paper backgrounds and crisp text.
 
 1. **Auto-Crop & Perspective Correction**: Detects page boundaries and warps tilted photos into a flat top-down rectangle.
 2. **Two-Page Book Split (Optional)**: Splits a two-page book spread along the center spine gutter into left and right pages before processing.
-3. **Page Dewarping (Curve Flattening)**: On forms, receipts and tables, uses the printed lines as the reference: every horizontal rule and dotted leader line (`Date ......`) is mapped to a level line and every column rule to a plumb line, with text lines as secondary guides, so bent or twisted paper comes out square. Pages without rules fall back to straightening curved text baselines. Both paths use 2D displacement remapping.
+3. **Page Dewarping (Curve Flattening)**: On forms, receipts and tables, uses the printed lines as the reference: every horizontal rule (solid, broken or dashed, as on photocopies), dotted leader line (`Date ......`) and shaded header-bar edge is mapped to a level line and every column rule to a plumb line, with text lines as secondary guides, so bent or twisted paper comes out square. Pages without rules fall back to straightening curved text baselines. Both paths use 2D displacement remapping.
 4. **Illumination & Shadow Removal**: Estimates uneven background lighting and normalizes it so paper turns bright white without losing text detail.
 5. **Text Sharpening & Modes**: Supports `bw` (crisp black-on-white), `gray` (clean grayscale), and `color` (white paper with preserved ink/highlight colors), plus optional PDF export.
 
