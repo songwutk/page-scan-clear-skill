@@ -154,8 +154,11 @@ def _fit_quad_from_mask(mask: np.ndarray) -> np.ndarray | None:
     if min(h_left, h_right) / max(h_left, h_right, 1e-5) < 0.72:
         return None
     return rect
-def _detect_page_quad_grabcut(small: np.ndarray) -> np.ndarray | None:
-    """Segment the paper sheet using LAB paper-color statistics + GrabCut."""
+def _detect_page_quad_grabcut(small: np.ndarray) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """
+    Segment the paper sheet using LAB paper-color statistics + GrabCut.
+    Returns (quad, page_mask) in `small` coordinates; either may be None.
+    """
     h, w = small.shape[:2]
     # Suppress interior text so paper appears uniform.
     k = max(9, (min(h, w) // 35) | 1)
@@ -186,33 +189,36 @@ def _detect_page_quad_grabcut(small: np.ndarray) -> np.ndarray | None:
     # Far-color pixels are sure background.
     gc_mask[dist > 2.1] = cv2.GC_BGD
     if not (np.any(gc_mask == cv2.GC_FGD) and np.any(gc_mask == cv2.GC_BGD)):
-        return None
+        return None, None
     bgd_model = np.zeros((1, 65), np.float64)
     fgd_model = np.zeros((1, 65), np.float64)
+    # GrabCut's GMM init uses OpenCV's global RNG; seed it so the same photo
+    # always yields the same crop (batch runs would otherwise drift by a few px).
+    cv2.setRNGSeed(12345)
     try:
         cv2.grabCut(closed, gc_mask, None, bgd_model, fgd_model, 4, cv2.GC_INIT_WITH_MASK)
     except cv2.error:
-        return None
+        return None, None
     fg = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
     # Break any thin bridges to the image border before selecting the paper component.
     fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9)))
     # Keep the largest connected component containing (or closest to) the center.
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
     if num_labels <= 1:
-        return None
+        return None, None
     center_label = int(labels[h // 2, w // 2])
     if center_label == 0 or stats[center_label, cv2.CC_STAT_AREA] < h * w * 0.20:
         # Pick largest non-background component.
         areas = stats[1:, cv2.CC_STAT_AREA]
         center_label = int(np.argmax(areas)) + 1
         if stats[center_label, cv2.CC_STAT_AREA] < h * w * 0.20:
-            return None
+            return None, None
     page_mask = np.where(labels == center_label, 255, 0).astype(np.uint8)
     # Smooth small notches/fingers along the boundary.
     page_mask = cv2.morphologyEx(
         page_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
     )
-    return _fit_quad_from_mask(page_mask)
+    return _fit_quad_from_mask(page_mask), page_mask
 def _measure_line_skew(img: np.ndarray) -> tuple[float | None, float | None]:
     """
     Measure median angular deviation (in degrees) of dominant horizontal and
@@ -272,10 +278,11 @@ def auto_crop_perspective(img: np.ndarray) -> np.ndarray:
     max_dim = 500.0
     scale = min(1.0, max_dim / max(h, w))
     small = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
-    page_quad = _detect_page_quad_grabcut(small)
+    page_quad, page_mask = _detect_page_quad_grabcut(small)
     if page_quad is not None:
         page_quad = page_quad / scale
     else:
+        page_mask = None
         # Fallback: Canny edge 4-point contour detection.
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
         closed = cv2.morphologyEx(small, cv2.MORPH_CLOSE, kernel, iterations=2)
@@ -330,17 +337,123 @@ def auto_crop_perspective(img: np.ndarray) -> np.ndarray:
     if h_before is not None and h_after is not None:
         if abs(h_after) > abs(h_before) + 1.2 and abs(h_after) > 1.5:
             return _deskew_and_crop_rect(img, rect, h_before)
-    # Trim a tiny 0.8% border to eliminate any dark background halo on the outer edge.
-    trim_x = max(2, int(max_w * 0.008))
-    trim_y = max(2, int(max_h * 0.008))
-    if max_w > trim_x * 4 and max_h > trim_y * 4:
-        warped = warped[trim_y : max_h - trim_y, trim_x : max_w - trim_x]
+    if page_mask is not None:
+        # Paint background slivers (where the straight-edge quad overshoots a wavy
+        # paper edge) with paper color instead of trimming, so no page content is lost.
+        warped = _fill_outside_page(warped, page_mask, matrix, scale)
+    else:
+        # Fallback detector has no page mask: trim a tiny 0.8% border to
+        # eliminate any dark background halo on the outer edge.
+        trim_x = max(2, int(max_w * 0.008))
+        trim_y = max(2, int(max_h * 0.008))
+        if max_w > trim_x * 4 and max_h > trim_y * 4:
+            warped = warped[trim_y : max_h - trim_y, trim_x : max_w - trim_x]
     return _fine_deskew_by_lines(warped)
+def _fill_outside_page(
+    warped: np.ndarray, small_mask: np.ndarray, matrix: np.ndarray, scale: float
+) -> np.ndarray:
+    """
+    Warp the (downscaled) page mask into the rectified frame and replace
+    non-page pixels near the outer border with the median paper color.
+    Only a thin border band is touched, so interior content is never altered.
+    """
+    h, w = warped.shape[:2]
+    # Homography from small-mask coordinates straight into the warped frame.
+    to_full = np.diag([1.0 / scale, 1.0 / scale, 1.0])
+    m_small = (matrix @ to_full).astype(np.float64)
+    mask = cv2.warpPerspective(
+        small_mask.astype(np.float32) / 255.0, m_small, (w, h),
+        flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0,
+    )
+    # Smooth away the 1-small-pixel staircase of the upscaled mask before thresholding.
+    mask = cv2.GaussianBlur(mask, (0, 0), sigmaX=max(1.0, 0.8 / scale))
+    page = (mask > 0.5).astype(np.uint8) * 255
+    # Fill interior holes: only background connected to the outer contour counts.
+    contours, _ = cv2.findContours(page, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return warped
+    page = np.zeros_like(page)
+    cv2.drawContours(page, [max(contours, key=cv2.contourArea)], -1, 255, thickness=-1)
+    # The mask is ~1-3 small-pixels accurate; erode by that much to swallow the
+    # halo and the shaded paper-edge line (about the width of the old 0.8% trim,
+    # but only background/edge pixels are repainted instead of cropping content).
+    e = max(3, int(np.ceil(3.0 / scale)))
+    page = cv2.erode(page, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * e + 1, 2 * e + 1)))
+    # Restrict edits to a 3% border band.
+    band = np.zeros((h, w), dtype=bool)
+    bx, by = max(2, int(w * 0.03)), max(2, int(h * 0.03))
+    band[:by, :] = band[-by:, :] = True
+    band[:, :bx] = band[:, -bx:] = True
+    outside = band & (page == 0)
+    # Background slivers thinner than one mask pixel (where the straight quad edge
+    # overshoots the paper by a few px) are invisible to the coarse mask. Catch them
+    # as dark pixels inside a thin outer ring that are connected to the frame edge;
+    # text near the edge is surrounded by paper, so it is not connected and stays.
+    gray = cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY) if warped.ndim == 3 else warped
+    inside_px = gray[page > 0]
+    if inside_px.size:
+        paper_lvl = float(np.median(inside_px[:: max(1, inside_px.size // 200000)]))
+        ring = np.zeros((h, w), dtype=bool)
+        ring[:e, :] = ring[-e:, :] = True
+        ring[:, :e] = ring[:, -e:] = True
+        dark = (ring & (gray < paper_lvl * 0.88)).astype(np.uint8)
+        n, labels, _, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
+        if n > 1:
+            edge_labels = np.unique(
+                np.concatenate([labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]])
+            )
+            edge_labels = edge_labels[edge_labels > 0]
+            if edge_labels.size:
+                sliver = np.isin(labels, edge_labels).astype(np.uint8)
+                sliver = cv2.dilate(sliver, np.ones((5, 5), np.uint8)) > 0
+                outside |= sliver & ring
+    if not np.any(outside) or np.mean(outside) > 0.25:
+        return warped
+    return _fill_with_local_paper(warped, outside)
+def _fill_with_local_paper(img: np.ndarray, fill_mask: np.ndarray) -> np.ndarray:
+    """
+    Replace `fill_mask` pixels with a smooth local paper-color estimate taken from
+    the remaining pixels (text suppressed by a max filter), feathered at the seam.
+    Matching local paper brightness keeps the fill invisible after illumination
+    normalization; a single flat color would leave gray seams next to shaded paper.
+    """
+    if not np.any(fill_mask):
+        return img
+    h, w = img.shape[:2]
+    s = min(1.0, 400.0 / max(h, w))
+    sw, sh = max(1, int(round(w * s))), max(1, int(round(h * s)))
+    small = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32)
+    if small.ndim == 2:
+        small = small[..., None]
+    valid = cv2.resize((~fill_mask).astype(np.float32), (sw, sh), interpolation=cv2.INTER_AREA)
+    valid = (valid > 0.99).astype(np.float32)
+    # Max filter removes text strokes so the estimate follows the paper, not the ink.
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    paper = cv2.dilate(small * valid[..., None], k)
+    paper = paper.reshape(sh, sw, -1)
+    valid_d = cv2.dilate(valid, k)
+    # Normalized convolution: average only over valid (paper) pixels.
+    sigma = max(2.0, max(sw, sh) * 0.02)
+    num = cv2.GaussianBlur(paper * valid_d[..., None], (0, 0), sigmaX=sigma).reshape(sh, sw, -1)
+    den = cv2.GaussianBlur(valid_d, (0, 0), sigmaX=sigma)[..., None]
+    fallback = np.median(small[valid > 0], axis=0) if np.any(valid > 0) else small.reshape(-1, small.shape[2]).max(axis=0)
+    est = np.where(den > 1e-3, num / np.maximum(den, 1e-3), fallback)
+    est = cv2.resize(est, (w, h), interpolation=cv2.INTER_LINEAR).reshape(h, w, -1)
+    alpha = cv2.GaussianBlur(fill_mask.astype(np.float32), (0, 0), sigmaX=2.0)
+    alpha = np.maximum(alpha, fill_mask.astype(np.float32))[..., None]
+    src = img.astype(np.float32).reshape(h, w, -1)
+    out = np.clip(src * (1.0 - alpha) + est * alpha, 0, 255).astype(np.uint8)
+    return out.reshape(img.shape)
 def _fine_deskew_by_lines(img: np.ndarray) -> np.ndarray:
     """Apply a fine rotation deskew if clear straight edges/lines share a residual tilt."""
     h, w = img.shape[:2]
-    scale = min(1.0, 900.0 / max(h, w))
-    small = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+    # Estimate the angle on the inner page area (skip a 0.8% border band) so
+    # page-edge artifacts and fill seams don't steer the Hough statistics.
+    bx, by = max(2, int(w * 0.008)), max(2, int(h * 0.008))
+    inner = img[by : h - by, bx : w - bx] if (w > bx * 4 and h > by * 4) else img
+    ih, iw = inner.shape[:2]
+    scale = min(1.0, 900.0 / max(ih, iw))
+    small = cv2.resize(inner, (int(iw * scale), int(ih * scale)), interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     edges = cv2.Canny(gray, 40, 120)
     min_len = int(min(small.shape[:2]) * 0.12)
@@ -372,9 +485,24 @@ def _fine_deskew_by_lines(img: np.ndarray) -> np.ndarray:
         return img
     center = (w * 0.5, h * 0.5)
     rot = cv2.getRotationMatrix2D(center, float(q50), 1.0)
-    return cv2.warpAffine(
-        img, rot, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+    # Expand the canvas so rotated corners (and the text near them) are not clipped.
+    cos_a, sin_a = abs(rot[0, 0]), abs(rot[0, 1])
+    new_w = int(np.ceil(h * sin_a + w * cos_a))
+    new_h = int(np.ceil(h * cos_a + w * sin_a))
+    rot[0, 2] += (new_w - w) * 0.5
+    rot[1, 2] += (new_h - h) * 0.5
+    out = cv2.warpAffine(
+        img, rot, (new_w, new_h), flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_CONSTANT, borderValue=0,
     )
+    # Fill the new corner wedges (and the interpolated seam) with local paper
+    # color; replicating edge pixels would smear page-edge shading into streaks.
+    coverage = cv2.warpAffine(
+        np.full((h, w), 255, np.uint8), rot, (new_w, new_h), flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+    )
+    wedge = cv2.dilate((coverage < 250).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    return _fill_with_local_paper(out, wedge)
 def _estimate_vertical_dewarp_field(gray: np.ndarray) -> np.ndarray | None:
     """
     Estimate a smooth 2D vertical displacement field dy(y, x) from curved text lines.
@@ -611,11 +739,384 @@ def _estimate_horizontal_dewarp_field(gray: np.ndarray) -> np.ndarray | None:
     if float(np.min(1.0 + ddx)) < 0.85 or float(np.max(1.0 + ddx)) > 1.15:
         return None
     return dx_px
+def _robust_polyfit(u: np.ndarray, v: np.ndarray, deg: int, iters: int = 3) -> tuple[np.ndarray, np.ndarray]:
+    """Polynomial fit v(u) with iterative outlier rejection. Returns (inlier_mask, fitted_v)."""
+    c, s = float(u.mean()), max(1.0, float(np.ptp(u)) * 0.5)
+    un = (u - c) / s
+    keep = np.ones(u.size, dtype=bool)
+    coeffs = np.polyfit(un, v, deg)
+    for _ in range(iters):
+        res = np.abs(v - np.polyval(coeffs, un))
+        new_keep = res < max(1.2, 3.0 * float(np.median(res[keep])) + 0.4)
+        if new_keep.sum() < max(8, deg + 2) or np.array_equal(new_keep, keep):
+            break
+        keep = new_keep
+        coeffs = np.polyfit(un[keep], v[keep], deg)
+    return keep, np.polyval(coeffs, un)
+
+
+def _fragments_join(
+    gu: np.ndarray, gv: np.ndarray, us: np.ndarray, vs: np.ndarray, tol: float, max_gap: float
+) -> bool:
+    """
+    True when fragment (us, vs) continues the line (gu, gv) across a gap (text or
+    handwriting printed over it). Each side is extended with its own end slope and
+    the two must meet in the middle of the gap, so a line on a bent sheet, whose
+    halves have different slopes, is still recognised as one line.
+    """
+    if float(us.min()) >= float(gu.max()) - tol:
+        left, right = (gu, gv), (us, vs)
+    elif float(us.max()) <= float(gu.min()) + tol:
+        left, right = (us, vs), (gu, gv)
+    else:
+        return False
+
+    def end_line(u: np.ndarray, v: np.ndarray, at_right: bool) -> tuple[float, float, float]:
+        order = np.argsort(u)
+        u, v = u[order], v[order]
+        m = max(5, u.size // 4)
+        u, v = (u[-m:], v[-m:]) if at_right else (u[:m], v[:m])
+        k = np.polyfit(u, v, 1)
+        x_end = float(u[-1] if at_right else u[0])
+        return x_end, float(np.polyval(k, x_end)), float(k[0])
+
+    xl, yl, kl = end_line(*left, at_right=True)
+    xr, yr, kr = end_line(*right, at_right=False)
+    gap = xr - xl
+    if gap > max_gap or abs(kl - kr) > 0.03:
+        return False
+    xm = 0.5 * (xl + xr)
+    return abs((yl + kl * (xm - xl)) - (yr + kr * (xm - xr))) < tol + 0.01 * max(gap, 0.0)
+
+
+def _rule_curves(bw: np.ndarray, min_span_frac: float) -> tuple[list[tuple[np.ndarray, np.ndarray]], np.ndarray]:
+    """
+    Extract long horizontal ruled lines (table borders, underlines) from a binary ink
+    mask as centerline samples. Collinear fragments are merged so one physical rule
+    gets one straightening target. Call on `bw.T` for vertical rules (coords swap).
+    Returns (curves as (u_along, v_center) arrays, rule pixel mask).
+    """
+    h, w = bw.shape
+    length = max(15, int(w * 0.04))
+    # Thicken across the rule direction first so a rule tilted by a few degrees
+    # still contains long straight runs (a thin 3-degree line would otherwise be
+    # chopped into short pieces by the opening), then keep only real ink pixels.
+    thick = cv2.dilate(bw, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 5)))
+    rules = cv2.morphologyEx(
+        thick, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (length, 1))
+    )
+    rules = cv2.bitwise_and(rules, bw)
+    rules = cv2.morphologyEx(
+        rules, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (max(5, length // 3), 1))
+    )
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(rules, connectivity=8)
+    max_thick = max(3.0, h * 0.008)
+    frags: list[tuple[np.ndarray, np.ndarray]] = []
+    for i in range(1, n):
+        x, y, cw, ch, area = stats[i]
+        if cw < w * 0.06 or area / float(cw) > max_thick:
+            continue
+        roi = labels[y : y + ch, x : x + cw] == i
+        us: list[float] = []
+        vs: list[float] = []
+        for c in range(0, cw, max(1, cw // 160)):
+            r = np.flatnonzero(roi[:, c])
+            if 0 < r.size <= 2 * max_thick + 2:
+                us.append(float(x + c))
+                vs.append(float(y + r.mean()))
+        if len(us) >= 10:
+            frags.append((np.asarray(us), np.asarray(vs)))
+    # Merge collinear fragments (a rule broken by handwriting or faint ink).
+    frags.sort(key=lambda f: -float(np.ptp(f[0])))
+    tol = max(2.5, h * 0.004)
+    groups: list[list[tuple[np.ndarray, np.ndarray]]] = []
+    for us, vs in frags:
+        slope_f = np.polyfit(us, vs, 1)[0]
+        for g in groups:
+            gu = np.concatenate([p[0] for p in g])
+            gv = np.concatenate([p[1] for p in g])
+            k = np.polyfit(gu, gv, 1)
+            if (
+                abs(k[0] - slope_f) < 0.02 and float(np.median(np.abs(np.polyval(k, us) - vs))) < tol
+            ) or _fragments_join(gu, gv, us, vs, tol, max_gap=w * 0.35):
+                g.append((us, vs))
+                break
+        else:
+            groups.append([(us, vs)])
+    curves: list[tuple[np.ndarray, np.ndarray]] = []
+    for g in groups:
+        gu = np.concatenate([p[0] for p in g])
+        gv = np.concatenate([p[1] for p in g])
+        if float(np.ptp(gu)) < w * min_span_frac:
+            continue
+        order = np.argsort(gu)
+        gu, gv = gu[order], gv[order]
+        keep, fitted = _robust_polyfit(gu, gv, 3 if np.ptp(gu) > w * 0.5 else 2)
+        # Allow up to ~7 deg: on a bent sheet single table columns can lean 4-5 deg
+        # while their neighbours are nearly upright (diagonal handwriting is rejected
+        # later because it does not meet the ruled grid).
+        if abs(float(np.polyfit(gu[keep], fitted[keep], 1)[0])) > 0.12:
+            continue
+        curves.append((gu[keep], fitted[keep]))
+    return curves, rules
+
+
+def _dotted_line_curves(bw: np.ndarray) -> tuple[list[tuple[np.ndarray, np.ndarray]], np.ndarray]:
+    """
+    Find printed dotted leader lines ("Date ..........") and return them like ruled
+    lines: (curves, pixel mask). Small dots are joined into strokes and traced with
+    the rule extractor; a candidate is kept only if it is a row of evenly spaced dots,
+    so Thai tone marks and paper specks are not mistaken for a leader line.
+    """
+    h, w = bw.shape
+    dmax = max(3, int(round(w * 0.005)))
+    n, labels, stats, cents = cv2.connectedComponentsWithStats(bw, connectivity=8)
+    is_dot = (stats[:, 2] <= dmax) & (stats[:, 3] <= dmax) & (stats[:, 4] >= 2)
+    is_dot[0] = False
+    if int(is_dot.sum()) < 10:
+        return [], np.zeros_like(bw)
+    dots = is_dot[labels].astype(np.uint8) * 255
+    kx = max(5, int(round(w * 0.009)))
+    joined = cv2.morphologyEx(dots, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (kx, 1)))
+    candidates, mask = _rule_curves(joined, min_span_frac=0.06)
+    pts = cents[is_dot]
+    curves: list[tuple[np.ndarray, np.ndarray]] = []
+    for xs, ys in candidates:
+        y_at = np.interp(pts[:, 0], xs, ys)
+        inside = (pts[:, 0] >= xs[0]) & (pts[:, 0] <= xs[-1])
+        px = np.sort(pts[inside & (np.abs(pts[:, 1] - y_at) <= 2.0), 0])
+        if px.size < 10:
+            continue
+        gaps = np.diff(px)
+        med = float(np.median(gaps))
+        q1, q3 = np.percentile(gaps, [25, 75])
+        if med <= 0 or med > kx or (q3 - q1) > 0.6 * med:
+            continue
+        curves.append((xs, ys))
+    return curves, mask
+
+
+def _text_line_curves(bw_text: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Fit smooth centerline curves (x, y) to text lines (characters joined horizontally)."""
+    h, w = bw_text.shape
+    kx = max(15, int(w * 0.035))
+    blobs = cv2.morphologyEx(
+        bw_text, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (kx, 3))
+    )
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(blobs, connectivity=8)
+    curves: list[tuple[np.ndarray, np.ndarray]] = []
+    max_line_h = max(12, h * 0.065)
+    for i in range(1, n):
+        x, y, cw, ch, _ = stats[i]
+        if cw < w * 0.20 or ch > max_line_h or ch < 3 or cw / float(ch) < 5.0:
+            continue
+        roi = labels[y : y + ch, x : x + cw] == i
+        xs: list[float] = []
+        ys: list[float] = []
+        for cx in range(0, cw, max(2, cw // 40)):
+            r = np.flatnonzero(roi[:, cx])
+            if r.size:
+                xs.append(float(x + cx))
+                ys.append(float(y + r.mean()))
+        if len(xs) < 8:
+            continue
+        xs_a, ys_a = np.asarray(xs), np.asarray(ys)
+        if abs(np.polyfit(xs_a, ys_a, 1)[0]) > 0.07:
+            continue
+        keep, fitted = _robust_polyfit(xs_a, ys_a, 2)
+        if float(np.mean(np.abs(ys_a[keep] - fitted[keep]))) > max(3.0, ch * 0.35):
+            continue
+        curves.append((xs_a[keep], fitted[keep]))
+    return curves
+
+
+def _membrane_field(
+    px: np.ndarray, py: np.ndarray, val: np.ndarray, wts: np.ndarray,
+    w: int, h: int, cell: float, lam: float = 0.1, ridge: float = 1e-3,
+) -> np.ndarray:
+    """
+    Smooth scattered displacement samples onto a coarse node grid by minimizing
+    sum w*(F(p)-val)^2 + lam*|grad F|^2 (bilinear F). Between reference lines this
+    interpolates; far from data it decays gently instead of extrapolating wildly.
+    Returns the node grid (rows = y, cols = x), node (i, j) at (j*cell, i*cell).
+    """
+    gw, gh = int(np.ceil(w / cell)), int(np.ceil(h / cell))
+    nx, ny = gw + 1, gh + 1
+    n = nx * ny
+    fx = np.clip(px / cell, 0.0, gw - 1e-6)
+    fy = np.clip(py / cell, 0.0, gh - 1e-6)
+    ix, iy = np.floor(fx).astype(int), np.floor(fy).astype(int)
+    ax, ay = fx - ix, fy - iy
+    m = px.size
+    a_mat = np.zeros((m, n), dtype=np.float64)
+    rows = np.arange(m)
+    base = iy * nx + ix
+    np.add.at(a_mat, (rows, base), (1 - ax) * (1 - ay))
+    np.add.at(a_mat, (rows, base + 1), ax * (1 - ay))
+    np.add.at(a_mat, (rows, base + nx), (1 - ax) * ay)
+    np.add.at(a_mat, (rows, base + nx + 1), ax * ay)
+    ata = (a_mat * wts[:, None]).T @ a_mat
+    atb = a_mat.T @ (wts * val)
+    idx = np.arange(n).reshape(ny, nx)
+    for a, b in ((idx[:, :-1].ravel(), idx[:, 1:].ravel()), (idx[:-1, :].ravel(), idx[1:, :].ravel())):
+        np.add.at(ata, (a, a), lam)
+        np.add.at(ata, (b, b), lam)
+        np.add.at(ata, (a, b), -lam)
+        np.add.at(ata, (b, a), -lam)
+    ata[np.diag_indices(n)] += ridge
+    return np.linalg.solve(ata, atb).reshape(ny, nx)
+def _weighted_median(values: list[float], weights: list[float]) -> float:
+    v = np.asarray(values, dtype=np.float64)
+    wt = np.asarray(weights, dtype=np.float64)
+    order = np.argsort(v)
+    cdf = np.cumsum(wt[order]) / np.sum(wt)
+    return float(np.interp(0.5, cdf, v[order]))
+def _estimate_rule_guided_fields(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """
+    Straighten a page using its printed table/form rules as the primary reference
+    (text lines as secondary). Every horizontal rule is mapped onto a perfectly
+    horizontal line and every table column rule onto a perfectly vertical line;
+    a smooth membrane field carries the correction to the content in between.
+    Returns full-resolution (dx, dy) sampling offsets, or None when the page has
+    no usable ruled lines (callers then fall back to text-line dewarping).
+    """
+    h, w = gray.shape
+    work_w = min(1000, w)
+    s = work_w / float(w)
+    work_h = max(1, int(round(h * s)))
+    small = cv2.resize(gray, (work_w, work_h), interpolation=cv2.INTER_AREA)
+    bw = cv2.adaptiveThreshold(
+        small, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, 12
+    )
+    h_rules, h_mask = _rule_curves(bw, min_span_frac=0.25)
+    if len(h_rules) < 2:
+        return None
+    v_cand, v_mask_t = _rule_curves(bw.T, min_span_frac=0.08)
+    # Keep only vertical rules that belong to the ruled grid: they must meet at
+    # least two horizontal rules (rejects tall handwriting strokes).
+    v_rules: list[tuple[np.ndarray, np.ndarray]] = []
+    tol = work_h * 0.015
+    for ys_v, xs_v in v_cand:
+        x_mid = float(np.median(xs_v))
+        hits = 0
+        for xs_h, ys_h in h_rules:
+            if xs_h[0] - tol <= x_mid <= xs_h[-1] + tol:
+                y_h = float(np.interp(x_mid, xs_h, ys_h))
+                if ys_v.min() - tol <= y_h <= ys_v.max() + tol:
+                    hits += 1
+        if hits >= 2:
+            v_rules.append((ys_v, xs_v))
+    # Printed dotted leader lines ("Date ......") are straight references too; they
+    # anchor areas the table does not reach (e.g. the header of a form).
+    dotted, dot_mask = _dotted_line_curves(bw)
+    # Text lines, measured with rules and dots erased so table cells don't merge into blobs.
+    rule_px = cv2.dilate(
+        cv2.bitwise_or(cv2.bitwise_or(h_mask, v_mask_t.T), dot_mask), np.ones((5, 5), np.uint8)
+    )
+    text_lines = _text_line_curves(cv2.bitwise_and(bw, cv2.bitwise_not(rule_px)))
+    # Printed lines outrank text near them. Text written on a rule or dotted line
+    # (filled-in handwriting, cell contents) is guided by that line instead, and a
+    # text line whose slope disagrees with a close printed line is a mis-detection
+    # (e.g. merged with a signature). Either would otherwise fight the printed line
+    # and fold the field between them.
+    refs = h_rules + dotted
+    near = work_h * 0.05
+
+    def overruled_by_reference(xs: np.ndarray, ys: np.ndarray) -> bool:
+        slope_t = float(np.polyfit(xs, ys, 1)[0])
+        for u, v in refs:
+            lo, hi = max(xs[0], u[0]), min(xs[-1], u[-1])
+            if hi - lo < 0.5 * float(np.ptp(xs)):
+                continue
+            sel = (xs >= lo) & (xs <= hi)
+            ref_y = np.interp(xs[sel], u, v)
+            gap = float(np.median(ref_y - ys[sel]))
+            if 0.0 < gap < near:
+                return True
+            if abs(gap) < 2.0 * near and abs(float(np.polyfit(xs[sel], ref_y, 1)[0]) - slope_t) > 0.025:
+                return True
+        return False
+
+    text_lines = [c for c in text_lines if not overruled_by_reference(*c)]
+    xc, yc = work_w * 0.5, work_h * 0.5
+    # Global tilt of horizontal lines from the rules (length-weighted median).
+    tan_t = _weighted_median(
+        [np.polyfit(u, v, 1)[0] for u, v in h_rules], [float(np.ptp(u)) for u, _ in h_rules]
+    )
+    # Lean of vertical lines; a pure rotation is assumed when there are no column rules.
+    if v_rules:
+        tan_l = _weighted_median(
+            [np.polyfit(u, v, 1)[0] for u, v in v_rules], [float(np.ptp(u)) for u, _ in v_rules]
+        )
+    else:
+        tan_l = -tan_t
+    cell = max(12.0, max(work_w, work_h) * 0.025)
+    # dy samples: each horizontal curve -> its own straight target row.
+    py_l, px_l, pv_l, pw_l = [], [], [], []
+    # Printed rules are precise references (weight 4), dotted leaders nearly so (3);
+    # text lines are noisier (Thai above/below marks and handwriting shift their
+    # centroid), so they only guide gently.
+    for curves, weight in ((h_rules, 4.0), (dotted, 3.0), (text_lines, 0.3)):
+        for xs, ys in curves:
+            tgt = float(np.median(ys - (xs - xc) * tan_t))
+            step = max(1, int(len(xs) // max(8, int(np.ptp(xs) / (cell * 0.5)))))
+            xs_s, ys_s = xs[::step], ys[::step]
+            px_l.append(xs_s - (tgt - yc) * tan_l)
+            py_l.append(np.full(xs_s.size, tgt))
+            pv_l.append(ys_s - tgt - (xs_s - xc) * tan_t)
+            pw_l.append(np.full(xs_s.size, weight))
+    dy_grid = _membrane_field(
+        np.concatenate(px_l), np.concatenate(py_l), np.concatenate(pv_l), np.concatenate(pw_l),
+        work_w, work_h, cell,
+    )
+    # dx samples: each vertical rule -> its own straight target column.
+    if v_rules:
+        px_l, py_l, pv_l, pw_l = [], [], [], []
+        for ys, xs in v_rules:
+            tgt = float(np.median(xs - (ys - yc) * tan_l))
+            step = max(1, int(len(ys) // max(8, int(np.ptp(ys) / (cell * 0.5)))))
+            ys_s, xs_s = ys[::step], xs[::step]
+            px_l.append(np.full(ys_s.size, tgt))
+            py_l.append(ys_s - (tgt - xc) * tan_t)
+            pv_l.append(xs_s - tgt - (ys_s - yc) * tan_l)
+            pw_l.append(np.full(ys_s.size, 4.0))
+        dx_grid = _membrane_field(
+            np.concatenate(px_l), np.concatenate(py_l), np.concatenate(pv_l), np.concatenate(pw_l),
+            work_w, work_h, cell,
+        )
+    else:
+        dx_grid = np.zeros_like(dy_grid)
+    # Evaluate on the full-resolution grid (node lookup via remap), back in full-res px.
+    gx, gy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    nodes_x = gx * np.float32(s / cell)
+    nodes_y = gy * np.float32(s / cell)
+    dy_res = cv2.remap(dy_grid.astype(np.float32), nodes_x, nodes_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    dx_res = cv2.remap(dx_grid.astype(np.float32), nodes_x, nodes_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    dy = (dy_res / s + (gx - w * 0.5) * np.float32(tan_t)).astype(np.float32)
+    dx = (dx_res / s + (gy - h * 0.5) * np.float32(tan_l)).astype(np.float32)
+    # Safety: no large displacements and no fold-over / strong local stretching.
+    if float(np.max(np.abs(dy))) > h * 0.06 or float(np.max(np.abs(dx))) > w * 0.06:
+        return None
+    ddy = np.diff(dy[::4, ::4], axis=0) / 4.0
+    ddx = np.diff(dx[::4, ::4], axis=1) / 4.0
+    if float(np.min(ddy)) < -0.3 or float(np.max(ddy)) > 0.3 or float(np.min(ddx)) < -0.3 or float(np.max(ddx)) > 0.3:
+        return None
+    return dx, dy
+
+
 def dewarp_page(img: np.ndarray) -> np.ndarray:
-    """Flatten curved text lines and straighten vertical lines on a photographed page."""
+    """
+    Flatten curved/tilted lines on a photographed page. Pages with printed rules
+    (tables, forms) are straightened from those rules plus text lines; other pages
+    use text-line curvature and any vertical lines.
+    """
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    dy = _estimate_vertical_dewarp_field(gray)
-    dx = _estimate_horizontal_dewarp_field(gray)
+    fields = _estimate_rule_guided_fields(gray)
+    if fields is not None:
+        dx, dy = fields
+    else:
+        dy = _estimate_vertical_dewarp_field(gray)
+        dx = _estimate_horizontal_dewarp_field(gray)
     if dy is None and dx is None:
         return img
     h, w = gray.shape
@@ -704,6 +1205,7 @@ def process_image(
     split_pages: bool = False,
     mode: str = "bw",
     strength: float = 1.0,
+    pad_left: float = 0.0,
 ) -> list[np.ndarray]:
     """Run the full scan-clear pipeline on a single input image."""
     pages = split_two_pages(img) if split_pages else [img]
@@ -713,8 +1215,16 @@ def process_image(
         if dewarp:
             current = dewarp_page(current)
         enhanced = enhance_scan(current, mode=mode, strength=strength)
+        if pad_left > 0:
+            enhanced = add_white_margin(enhanced, left_pct=pad_left)
         results.append(enhanced)
     return results
+def add_white_margin(img: np.ndarray, left_pct: float = 0.0) -> np.ndarray:
+    """Add a pure-white margin on the left, sized as a percent of page width."""
+    px = int(round(img.shape[1] * float(np.clip(left_pct, 0.0, 50.0)) / 100.0))
+    if px <= 0:
+        return img
+    return cv2.copyMakeBorder(img, 0, 0, px, 0, cv2.BORDER_CONSTANT, value=(255, 255, 255))
 def iter_input_images(input_path: Path) -> Iterable[Path]:
     """Yield image files from a single file or directory."""
     if input_path.is_file():
@@ -760,7 +1270,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-dewarp",
         action="store_true",
-        help="Disable curved text-line dewarping.",
+        help="Disable rule/text-line straightening (dewarping).",
     )
     parser.add_argument(
         "--split-pages",
@@ -772,6 +1282,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help="Whitening and contrast strength (default: 1.0, range 0.3-2.5).",
+    )
+    parser.add_argument(
+        "--pad-left",
+        type=float,
+        default=0.0,
+        help="Add a white margin on the left side, as a percent of page width (e.g. 5). Default: 0.",
     )
     parser.add_argument(
         "--quality",
@@ -817,6 +1333,7 @@ def main(argv: list[str] | None = None) -> int:
             split_pages=args.split_pages,
             mode=args.mode,
             strength=args.strength,
+            pad_left=args.pad_left,
         )
         for idx, page in enumerate(pages, start=1):
             if single_file_output:
